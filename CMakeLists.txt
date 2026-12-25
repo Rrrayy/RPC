@@ -1,9 +1,10 @@
-cmake_minimum_required(VERSION 3.0)
+cmake_minimum_required(VERSION 3.12)
 project(rpc)
 
-# C++17 标准
-set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CXX_STANDARD_REQUIRED True)
+# 项目使用 C++20 标准。
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
 
 # 查找 protobuf
 find_package(Protobuf REQUIRED)
@@ -43,6 +44,9 @@ add_executable(hash_alternative_test test/hash_alternative_test.cpp)
 target_link_libraries(hash_alternative_test rpc_core)
 add_executable(pool_borrow_test test/pool_borrow_test.cpp)
 target_link_libraries(pool_borrow_test rpc_core)
+
+add_executable(reconnect_test test/reconnect_test.cpp) # 验证重连时的请求隔离。
+target_link_libraries(reconnect_test rpc_core) # 调用真实的请求登记和清理逻辑。
 
 # RPC 服务端
 add_executable(server example/callee/server.cc example/user.pb.cc)
