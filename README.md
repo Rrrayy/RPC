@@ -1,10 +1,10 @@
-# RPC · C++17 RPC Framework
+# RPC · C++20 RPC Framework
 
 **简体中文** | [English](README.en.md)
 
-面向 Linux 的 C++17 RPC 框架原型，提供 Protobuf 服务调用、TCP 连接复用、ZooKeeper 服务发现、一致性哈希路由，以及基于请求 ID 的异步响应分发。
+面向 Linux 的 C++20 RPC 框架原型，提供 Protobuf 服务调用、TCP 连接复用、ZooKeeper 服务发现、一致性哈希路由，以及基于请求 ID 的异步响应分发。
 
-![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C?logo=cplusplus&logoColor=white)
+![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)
 ![Linux](https://img.shields.io/badge/platform-Linux-FCC624?logo=linux&logoColor=black)
 ![CMake](https://img.shields.io/badge/build-CMake-064F8C?logo=cmake&logoColor=white)
 
@@ -87,7 +87,7 @@ Response: response_len [4B] | RpcResponse
 
 ### 环境与依赖
 
-运行目标为 Linux，建议 Ubuntu 24.04。需要 C++17 编译器、CMake、Protobuf 编译器及开发库、Boost、glog、ZooKeeper C 多线程客户端库，以及已安装的 muduo 头文件和库。
+运行目标为 Linux，建议 Ubuntu 24.04。需要支持 C++20 的编译器、CMake 3.12 或更新版本、Protobuf 编译器及开发库、Boost、glog、ZooKeeper C 多线程客户端库，以及已安装的 muduo 头文件和库。
 
 Ubuntu 依赖安装：
 
@@ -177,10 +177,11 @@ Compose 使用 `test.docker.conf` 和固定子网 `172.30.0.0/24`。如与本机
 以下目标由 CMake 构建。当前未注册 CTest 测试集，因此通过直接运行对应程序执行检查：
 
 ```bash
-cmake --build build --target controller_test config_test hash_alternative_test pool_borrow_test cluster_test_server cluster_test_client -j"$(nproc)"
+cmake --build build --target controller_test config_test hash_alternative_test pool_borrow_test reconnect_test cluster_test_server cluster_test_client -j"$(nproc)"
 ./build/controller_test
 ./build/hash_alternative_test
 ./build/pool_borrow_test
+./build/reconnect_test
 ./build/config_test -i ./test.conf
 ```
 
@@ -189,6 +190,7 @@ cmake --build build --target controller_test config_test hash_alternative_test p
 | `controller_test` | 控制器状态和重置 |
 | `hash_alternative_test` | 一致性哈希备用节点选择边界 |
 | `pool_borrow_test` | 连接池借用失败后的状态恢复 |
+| `reconnect_test` | 同地址重连请求隔离，以及响应、断连、发送失败并发竞争时回调恰好执行一次 |
 | `cluster_test_server` / `cluster_test_client` | 双实例请求分布、节点下线及恢复期间的路由行为 |
 | `config_test` | 配置文件读取结果 |
 

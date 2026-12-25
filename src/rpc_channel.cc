@@ -80,13 +80,13 @@ bool RpcChannel::RegisterPendingRequest(const std::shared_ptr<PendingRequest>& p
 	return result.second;
 }
 
-std::shared_ptr<RpcChannel::PendingRequest> RpcChannel::TakePendingRequest(std::uint64_t request_id)
-{
+std::shared_ptr<RpcChannel::PendingRequest> RpcChannel::TakePendingRequest(std::uint64_t request_id, // 按编号查找。
+	const std::shared_ptr<ConnectionState>& connection){ // 同时核对连接归属。
 	std::lock_guard<std::mutex> lock(pending_mutex);
 
 	auto iter=pending_requests.find(request_id);
 
-	if(iter==pending_requests.end()){
+	if(iter==pending_requests.end()||iter->second->connection!=connection){ // 其他连接不能取走该请求。
 		return nullptr;
 	}
 
@@ -97,7 +97,7 @@ std::shared_ptr<RpcChannel::PendingRequest> RpcChannel::TakePendingRequest(std::
 }
 
 void RpcChannel::FailPendingRequests(
-	const std::string& endpoint,
+	const std::shared_ptr<ConnectionState>& connection, // 标识正在退出的连接。
 	const std::string& reason
 )
 {
@@ -108,7 +108,7 @@ void RpcChannel::FailPendingRequests(
 
 		for(auto iter=pending_requests.begin();
 			iter!=pending_requests.end();){
-			if(iter->second->endpoint==endpoint){
+			if(iter->second->connection==connection){ // 同地址重连产生的新对象不受影响。
 				failed_requests.push_back(iter->second);
 				iter=pending_requests.erase(iter);
 			}
@@ -225,13 +225,7 @@ std::shared_ptr<RpcChannel::ConnectionState> RpcChannel::GetOrCreateConnection(c
 
 		new_connection->stopped.store(true);
 
-		{
-			std::lock_guard<std::mutex> lock(
-				connections_mutex
-			);
-
-			connections.erase(endpoint);
-		}
+		RemoveConnection(new_connection); // 启动失败也不能删除并发建立的替代连接。
 
 		ReleaseConnection(new_connection);
 
@@ -340,7 +334,7 @@ void RpcChannel::ReaderLoop(const std::shared_ptr<ConnectionState>& connection)
 
 		std::shared_ptr<PendingRequest> pending_request=
 			TakePendingRequest(
-				rpc_response.request_id()
+				rpc_response.request_id(),connection // 只接受来自原连接的响应。
 			);
 
 		if(pending_request==nullptr){
@@ -378,20 +372,22 @@ void RpcChannel::ReaderLoop(const std::shared_ptr<ConnectionState>& connection)
 	connection->stopped.store(true);
 
 	FailPendingRequests(
-		connection->endpoint,
+		connection, // 按实例清理，允许同地址的新连接继续工作。
 		"rpc connection closed"
 	);
 
-	{
-		std::lock_guard<std::mutex> lock(connections_mutex);
-		auto iter=connections.find(connection->endpoint);
-		if(iter!=connections.end()&&iter->second==connection){
-			connections.erase(iter);
-		}
-	}
-
+	RemoveConnection(connection); // 清理映射时再次核对实例。
 	ReleaseConnection(connection);
 }
+
+void RpcChannel::RemoveConnection(const std::shared_ptr<ConnectionState>& connection){ // 两条退出路径共用身份检查。
+	std::lock_guard<std::mutex> lock(connections_mutex); // 查找和删除必须在同一把锁内完成。
+	auto iter=connections.find(connection->endpoint); // 地址仅用于定位当前映射。
+	if(iter!=connections.end()&&iter->second==connection){ // 地址可能已经指向新连接。
+		connections.erase(iter); // 只移除原实例。
+	}
+}
+
 void RpcChannel::CallMethod(
 	const google::protobuf::MethodDescriptor* method,
 	google::protobuf::RpcController* controller,
@@ -574,7 +570,7 @@ void RpcChannel::CallMethodAsync(
 		std::make_shared<PendingRequest>();
 
 	pending_request->request_id=current_request_id;
-	pending_request->endpoint=endpoint;
+	pending_request->connection=connection; // 在登记前绑定本次发送实际使用的连接。
 	pending_request->controller=controller;
 	pending_request->response=response;
 	pending_request->done=done;
@@ -608,7 +604,7 @@ void RpcChannel::CallMethodAsync(
 	}
 
 	std::shared_ptr<PendingRequest> failed_request=
-		TakePendingRequest(current_request_id);
+		TakePendingRequest(current_request_id,connection); // 发送失败只取回本连接的请求。
 
 	connection->stopped.store(true);
 

@@ -1,10 +1,10 @@
-# RPC · C++17 RPC Framework
+# RPC · C++20 RPC Framework
 
 [简体中文](README.md) | **English**
 
-A Linux-oriented C++17 RPC framework prototype featuring Protobuf service calls, TCP connection reuse, ZooKeeper discovery, consistent-hash routing, and request-ID-based asynchronous response dispatch.
+A Linux-oriented C++20 RPC framework prototype featuring Protobuf service calls, TCP connection reuse, ZooKeeper discovery, consistent-hash routing, and request-ID-based asynchronous response dispatch.
 
-![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C?logo=cplusplus&logoColor=white)
+![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)
 ![Linux](https://img.shields.io/badge/platform-Linux-FCC624?logo=linux&logoColor=black)
 ![CMake](https://img.shields.io/badge/build-CMake-064F8C?logo=cmake&logoColor=white)
 
@@ -87,7 +87,7 @@ Unknown services, unknown methods, and invalid business arguments affect only th
 
 ### Environment and dependencies
 
-Linux is the runtime target; Ubuntu 24.04 is recommended. Dependencies include a C++17 compiler, CMake, the Protobuf compiler and development library, Boost, glog, the ZooKeeper multithreaded C client library, and installed muduo headers and libraries.
+Linux is the runtime target; Ubuntu 24.04 is recommended. Dependencies include a C++20-capable compiler, CMake 3.12 or newer, the Protobuf compiler and development library, Boost, glog, the ZooKeeper multithreaded C client library, and installed muduo headers and libraries.
 
 Install Ubuntu dependencies:
 
@@ -177,10 +177,11 @@ Compose uses `test.docker.conf` and the fixed subnet `172.30.0.0/24`. If it conf
 The following targets are built by CMake. No CTest suite is currently registered, so run each executable directly:
 
 ```bash
-cmake --build build --target controller_test config_test hash_alternative_test pool_borrow_test cluster_test_server cluster_test_client -j"$(nproc)"
+cmake --build build --target controller_test config_test hash_alternative_test pool_borrow_test reconnect_test cluster_test_server cluster_test_client -j"$(nproc)"
 ./build/controller_test
 ./build/hash_alternative_test
 ./build/pool_borrow_test
+./build/reconnect_test
 ./build/config_test -i ./test.conf
 ```
 
@@ -189,6 +190,7 @@ cmake --build build --target controller_test config_test hash_alternative_test p
 | `controller_test` | Controller state and reset behavior |
 | `hash_alternative_test` | Consistent-hash alternate-node selection boundaries |
 | `pool_borrow_test` | Connection-pool state recovery after borrow failures |
+| `reconnect_test` | Same-endpoint reconnect isolation and exactly-once callback completion under response, disconnect, and send-failure races |
 | `cluster_test_server` / `cluster_test_client` | Two-instance request distribution and routing during node removal/recovery |
 | `config_test` | Configuration file loading |
 

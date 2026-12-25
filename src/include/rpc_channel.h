@@ -38,9 +38,11 @@ public:
 	)override;
 
 private:
+	friend struct ReconnectTest; // 允许测试固定旧连接清理与新请求登记的先后顺序。
+	struct ConnectionState; // 请求只需持有连接指针，完整定义在下方。
 	struct PendingRequest {
 		std::uint64_t request_id;
-		std::string endpoint;
+		std::shared_ptr<ConnectionState> connection; // 保留原连接身份，重连后地址和描述符都可能复用。
 		google::protobuf::RpcController* controller;
 		google::protobuf::Message* response;
 		google::protobuf::Closure* done;
@@ -111,14 +113,17 @@ private:
 	
 	bool RegisterPendingRequest(const std::shared_ptr<PendingRequest>& pending_request);
 
-	std::shared_ptr<PendingRequest> TakePendingRequest(std::uint64_t request_id);
+	std::shared_ptr<PendingRequest> TakePendingRequest(std::uint64_t request_id, // 指定要完成的请求。
+		const std::shared_ptr<ConnectionState>& connection); // 限制为当前连接的请求。
 
 	void FailPendingRequests(
-		const std::string& endpoint,
+		const std::shared_ptr<ConnectionState>& connection, // 只清理退出的连接实例。
 		const std::string& reason
 	);
 
 	void FailAllPendingRequests(const std::string& reason);
+
+	void RemoveConnection(const std::shared_ptr<ConnectionState>& connection); // 仅移除仍由该实例占用的地址映射。
 
 	void ReleaseConnection(
 		const std::shared_ptr<ConnectionState>& connection
