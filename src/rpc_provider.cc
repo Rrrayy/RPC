@@ -66,8 +66,12 @@ void RpcProvider::Run(){
     std::shared_ptr<muduo::net::TcpServer> server = std::make_shared<muduo::net::TcpServer>(&event_loop , address , "RpcProvider");
     server->setConnectionCallback(std::bind(&RpcProvider::OnConnection,this,std::placeholders::_1));
     server->setMessageCallback(std::bind(&RpcProvider::OnMessage,this,std::placeholders::_1,std::placeholders::_2, std::placeholders::_3));
-    server->setThreadNum(4);
-    m_thread_pool.start(100);
+	server->setThreadNum(4); // 容量控制不阻塞这些 IO 线程。
+	auto& config=RpcApplication::GetConfig(); // 配置仅在启动前加载。
+	executor.Start(CapacityOption(config,"rpc_workers",100), // 固定执行槽数量。
+		CapacityOption(config,"rpc_queue_limit",200,0), // 零表示不等待排队。
+		CapacityOption(config,"rpc_input_bytes",64*1024*1024)); // 已接受请求的输入预算。
+	output_limit=CapacityOption(config,"rpc_output_bytes",8*1024*1024); // 缓慢接收端的缓冲上限。
     ZkClient zkclient;
     zkclient.Start();
     for(auto &sp : service_map){
@@ -83,6 +87,11 @@ void RpcProvider::Run(){
 }
 
 void RpcProvider::OnConnection(const muduo::net::TcpConnectionPtr &conn){
+	if(conn->connected()){ // 回调发生在连接所属 IO 线程。
+		conn->setHighWaterMarkCallback([](const muduo::net::TcpConnectionPtr& connection,std::size_t){ // 输出达到上限。
+			connection->forceClose(); // 不再向慢连接累计响应。
+		},output_limit);
+	}
     if(!conn->connected())
         conn->shutdown();
 }
@@ -162,28 +171,44 @@ void RpcProvider::OnMessage(const muduo::net::TcpConnectionPtr &conn, muduo::net
         google::protobuf::Service *service = it->second.service;
         const google::protobuf::MethodDescriptor *method = mit->second;
 
-        google::protobuf::Message *request = service->GetRequestPrototype(method).New();
-        if(!request->ParseFromString(args_str)){
-            delete request;
-			rpc::RpcResponse rpc_response;
-			rpc_response.set_error_code(3);
-			rpc_response.set_error_message("INVALID_REQUEST");
-			rpc_response.set_request_id(request_id);
-			SendRpcEnvelope(conn,rpc_response);
-            continue ;
-        }
-
-        google::protobuf::Message *response = service->GetResponsePrototype(method).New();
-        google::protobuf::Closure *done = new RpcClosure(
-            [this ,conn , response ,request,request_id	](){ this->SendRpcResponse(conn,response,request,request_id);});
-
-        m_thread_pool.run([service,method,request,response,done](){
-            service->CallMethod(method,nullptr,request,response,done);
-        });
+		const bool accepted=executor.TrySubmit(total_len,[this,conn,service,method,request_id,args=std::move(args_str)](std::shared_ptr<RpcExecutor::Permit> permit){ // 入队前先预留总输入与任务数量。
+			auto request=std::unique_ptr<google::protobuf::Message>(service->GetRequestPrototype(method).New()); // 仅执行时展开 Protobuf。
+			if(!request->ParseFromString(args)){ // 参数解析错误也必须归还许可。
+				rpc::RpcResponse error; // 保留请求关联。
+				error.set_request_id(request_id);error.set_error_code(3);error.set_error_message("INVALID_REQUEST"); // 明确失败。
+				SendRpcEnvelope(conn,error,permit);return; // IO 处理响应后归还执行容量。
+			}
+			auto response=std::unique_ptr<google::protobuf::Message>(service->GetResponsePrototype(method).New()); // 创建业务响应。
+			auto completed=std::make_shared<std::atomic<bool>>(false); // 区分已同步调用 done 后再抛出的异常。
+			auto* request_ptr=request.get();auto* response_ptr=response.get(); // 保留业务调用入口参数。
+			auto* done=new RpcClosure([this,conn,request_ptr,response_ptr,request_id,completed,permit](){ // 异步回调持有容量许可。
+				completed->store(true); // 在释放用户对象前标记完成。
+				SendRpcResponse(conn,response_ptr,request_ptr,request_id,permit); // IO 响应也保留预算。
+			});
+			request.release();response.release(); // 所有权交给完成回调。
+			try{service->CallMethod(method,nullptr,request_ptr,response_ptr,done);} // 同步或异步完成遵循 Protobuf done 契约。
+			catch(...){ // 抛异常代表服务放弃后续 done 调用。
+				if(!completed->exchange(true)){ // 同步已完成时不能再次清理。
+					delete done;delete request_ptr;delete response_ptr; // 回收尚未交付的对象与许可副本。
+					rpc::RpcResponse error; // 失败响应不重试业务。
+					error.set_request_id(request_id);error.set_error_code(7);error.set_error_message("BUSINESS_EXCEPTION"); // 业务异常。
+					SendRpcEnvelope(conn,error,permit); // 发送路径转交许可。
+				}
+			}
+		});
+		if(!accepted){ // 准入失败保证业务尚未执行。
+			rpc::RpcResponse error; // 小响应不占业务队列。
+			error.set_request_id(request_id);error.set_error_code(6);error.set_error_message("SERVER_OVERLOADED"); // 明确满载。
+			SendRpcEnvelope(conn,error); // IO 线程继续处理后续请求。
+		}
     }
 }
 
-void RpcProvider::SendRpcEnvelope(const muduo::net::TcpConnectionPtr& conn,const rpc::RpcResponse& response){
+void RpcProvider::SendRpcEnvelope(const muduo::net::TcpConnectionPtr& conn,const rpc::RpcResponse& response,std::shared_ptr<RpcExecutor::Permit> permit){
+	if(conn&&!conn->getLoop()->isInLoopThread()){ // 连接状态与缓冲只在所属 IO 线程访问。
+		conn->getLoop()->queueInLoop([this,conn,response,permit](){SendRpcEnvelope(conn,response,permit);}); // 容量限制同时约束待发送 IO 回调。
+		return; // 当前业务线程不读连接状态。
+	}
 	if(!conn||!conn->connected()){
 		LOG(ERROR)<<"connection already closed";
 		return;
@@ -219,10 +244,13 @@ void RpcProvider::SendRpcEnvelope(const muduo::net::TcpConnectionPtr& conn,const
     std::memcpy(send_buffer.data(),&network_length,sizeof(network_length));
     std::memcpy(send_buffer.data()+sizeof(network_length),response_str.data(),response_str.size());
 
-    conn->send(send_buffer);
+	if(conn->outputBuffer()->readableBytes()>output_limit||send_buffer.size()>output_limit-conn->outputBuffer()->readableBytes()){ // 防止缓冲超限。
+		conn->forceClose();return; // 慢连接交给客户端明确失败。
+	}
+	conn->send(send_buffer); // 已在所属 IO 线程。
 }
 
-void RpcProvider::SendRpcResponse(const muduo::net::TcpConnectionPtr& conn, google::protobuf::Message* response, google::protobuf::Message* request, std::uint64_t request_id){
+void RpcProvider::SendRpcResponse(const muduo::net::TcpConnectionPtr& conn,google::protobuf::Message* response,google::protobuf::Message* request,std::uint64_t request_id,std::shared_ptr<RpcExecutor::Permit> permit){
     if(response==nullptr||request==nullptr){
 		LOG(ERROR)<<"invalid response or request ";
 		delete response;
@@ -237,7 +265,7 @@ void RpcProvider::SendRpcResponse(const muduo::net::TcpConnectionPtr& conn, goog
 		LOG(ERROR)<<"serialize business response failed";
 		rpc_response.set_error_code(4);
 		rpc_response.set_error_message("RESPONSE_SERIALIZATION_FAILED");
-		SendRpcEnvelope(conn,rpc_response);
+		SendRpcEnvelope(conn,rpc_response,permit); // 错误响应经过相同容量路径。
 		delete response;
 		delete request;
 		return;
@@ -246,13 +274,14 @@ void RpcProvider::SendRpcResponse(const muduo::net::TcpConnectionPtr& conn, goog
 	rpc_response.set_error_code(0);
 	rpc_response.set_payload(payload);
 
-	SendRpcEnvelope(conn,rpc_response);
+	SendRpcEnvelope(conn,rpc_response,permit); // IO 线程消费响应后释放执行槽。
 
 	delete response;
 	delete request;
 }
 
 RpcProvider::~RpcProvider(){
+	executor.Stop(); // 所有业务许可释放后再销毁服务对象。
     std::cout<<"~RpcProvider()"<<std::endl;
     for(auto &sp : service_map){
         if(sp.second.service!=nullptr){

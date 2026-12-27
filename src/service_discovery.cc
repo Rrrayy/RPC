@@ -1,5 +1,7 @@
 #include "service_discovery.h"
 #include "rpc_logger.h"
+#include "rpc_application.h" // 启动前设置容量参数。
+#include <algorithm> // 计算阈值上限。
 
 ServiceDiscovery &ServiceDiscovery::GetInstance()
 {
@@ -45,6 +47,7 @@ std::string ServiceDiscovery::GetTargetNode(const std::string &service_name, con
         }
 
         if(!new_nodes.empty()){
+			UpdateCapacityLocked(service_name,new_nodes); // 验证容量成功后再发布地址。
             iter->second->UpdateNodes(new_nodes);
             m_nodes_cache[service_name]=new_nodes;
         }
@@ -75,6 +78,8 @@ void ServiceDiscovery::WatcherCallback(zhandle_t *zh, int type, int state, const
         
         // 拿到数据后，再加写锁更新内存结构
         std::unique_lock<std::shared_timed_mutex> lock(sd->m_rw_mtx);
+		try{sd->UpdateCapacityLocked(service_name,new_nodes);} // C 回调边界隔离无效配置。
+		catch(const std::exception& error){LOG(ERROR)<<"capacity snapshot rejected: "<<error.what();return;} // 保留最近有效地址。
         if (sd->m_chash_map.find(service_name) != sd->m_chash_map.end()) {
             sd->m_chash_map[service_name]->UpdateNodes(new_nodes);
         }

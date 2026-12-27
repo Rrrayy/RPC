@@ -6,7 +6,7 @@
 #include <muduo/net/EventLoop.h>
 #include <muduo/net/InetAddress.h>
 #include <muduo/net/TcpConnection.h>
-#include <muduo/base/ThreadPool.h>
+#include "rpc_capacity.h" // 有界非阻塞业务准入。
 #include <google/protobuf/descriptor.h>
 #include <functional>
 #include <string>
@@ -21,9 +21,11 @@ public:
     void NotifyService(google::protobuf::Service* service);
     ~RpcProvider();
     void Run();
+	RpcExecutor::Stats CapacityStats()const{return executor.Snapshot();} // 暴露一致的在途、队列、字节和拒绝统计。
 private:
     muduo::net::EventLoop event_loop;
-    muduo::ThreadPool m_thread_pool;
+	RpcExecutor executor; // 异步 done 返回前持续占用执行名额。
+	std::size_t output_limit=8*1024*1024; // 单连接响应缓冲限制。
     struct ServiceInfo{
         google::protobuf::Service* service;
         std::unordered_map<std::string, const google::protobuf::MethodDescriptor*> method_map;
@@ -31,15 +33,15 @@ private:
     std::unordered_map<std::string, ServiceInfo>service_map;
     void OnConnection(const muduo::net::TcpConnectionPtr& conn);
     void OnMessage(const muduo::net::TcpConnectionPtr& conn , muduo::net::Buffer* buffer, muduo::Timestamp receive_time);
-	void SendRpcEnvelope(const muduo::net::TcpConnectionPtr& conn,const rpc::RpcResponse& response);
-    void SendRpcResponse(const muduo::net::TcpConnectionPtr& conn, google::protobuf::Message* response, google::protobuf::Message* request, std::uint64_t request_id);
+	void SendRpcEnvelope(const muduo::net::TcpConnectionPtr& conn,const rpc::RpcResponse& response,std::shared_ptr<RpcExecutor::Permit> permit={}); // 回投 IO 前保留容量。
+	void SendRpcResponse(const muduo::net::TcpConnectionPtr& conn,google::protobuf::Message* response,google::protobuf::Message* request,std::uint64_t request_id,std::shared_ptr<RpcExecutor::Permit> permit); // 转交响应阶段预算。
 
 };
 #endif
 
 // RpcProvider
 // ├── event_loop       主事件循环
-// ├── m_thread_pool    业务线程池
+// ├── executor         有界业务执行器与异步容量许可
 // ├── service_map      服务名 → ServiceInfo
 // │   ├── service      业务服务对象
 // │   └── method_map   方法名 → MethodDescriptor

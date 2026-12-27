@@ -120,6 +120,7 @@ void RpcChannel::FailPendingRequests(
 
 	for(const std::shared_ptr<PendingRequest>& pending_request:
 		failed_requests){
+		pending_request->reservation.reset(); // 回调重入前归还唯一领取请求的名额。
 		if(pending_request->controller!=nullptr){
 			pending_request->controller->SetFailed(reason);
 		}
@@ -146,6 +147,7 @@ void RpcChannel::FailAllPendingRequests(const std::string& reason)
 
 	for(const std::shared_ptr<PendingRequest>& pending_request:
 		failed_requests){
+		pending_request->reservation.reset(); // 通道关闭也必须归还在途预算。
 		if(pending_request->controller!=nullptr){
 			pending_request->controller->SetFailed(reason);
 		}
@@ -364,6 +366,7 @@ void RpcChannel::ReaderLoop(const std::shared_ptr<ConnectionState>& connection)
 			}
 		}
 
+		pending_request->reservation.reset(); // 正常响应在用户回调前归还名额。
 		if(pending_request->done!=nullptr){
 			pending_request->done->Run();
 		}
@@ -422,10 +425,13 @@ void RpcChannel::CallMethodAsync(
 	google::protobuf::Message* response,
 	google::protobuf::Closure* done)
 {
+	std::shared_ptr<RpcNodeLoad::Reservation> reservation; // 前置失败也要在回调前回滚。
 	auto finish_failed=[
+		&reservation,
 		controller,
 		done
 	](const std::string& reason){
+		reservation.reset(); // 用户回调可能重入并再次选择节点。
 		if(controller!=nullptr){
 			controller->SetFailed(reason);
 		}
@@ -463,16 +469,17 @@ void RpcChannel::CallMethodAsync(
 			std::memory_order_relaxed
 		)+1;
 
-	std::string endpoint=
-		ServiceDiscovery::GetInstance().GetTargetNode(
+	reservation=
+		ServiceDiscovery::GetInstance().ReserveNode(
 			service_name,
 			std::to_string(current_request_id)
 		);
 
-	if(endpoint.empty()){
-		finish_failed("hash ring returned empty node");
+	if(!reservation){
+		finish_failed("CLIENT_CAPACITY_EXHAUSTED_OR_NO_NODE");
 		return;
 	}
+	const auto endpoint=reservation->Endpoint(); // 选择和容量预留使用同一地址。
 
 	std::string argument_string;
 
@@ -574,8 +581,10 @@ void RpcChannel::CallMethodAsync(
 	pending_request->controller=controller;
 	pending_request->response=response;
 	pending_request->done=done;
+	pending_request->reservation=std::move(reservation); // 将局部 RAII 责任转交 pending。
 
 	if(!RegisterPendingRequest(pending_request)){
+		pending_request->reservation.reset(); // 登记失败时在回调前回滚。
 		finish_failed("duplicate rpc request id");
 		return;
 	}
@@ -614,6 +623,7 @@ void RpcChannel::CallMethodAsync(
 	);
 
 	if(failed_request!=nullptr){
+		failed_request->reservation.reset(); // 发送失败只释放成功领取的请求。
 		if(failed_request->controller!=nullptr){
 			failed_request->controller->SetFailed(
 				"send rpc request failed"
@@ -737,14 +747,14 @@ void RpcChannel::CallMethodSync(
 
 	std::string route_key=std::to_string(current_request_id);
 
-	std::string ip_port=
-		ServiceDiscovery::GetInstance().GetTargetNode(
+	auto reservation=
+		ServiceDiscovery::GetInstance().ReserveNode(
 			service_name,
 			route_key
 		);
 
-	if(ip_port.empty()){
-		set_failed("hash ring returned empty node");
+	if(!reservation){
+		set_failed("CLIENT_CAPACITY_EXHAUSTED_OR_NO_NODE");
 
 		if(done!=nullptr){
 			done->Run();
@@ -753,6 +763,7 @@ void RpcChannel::CallMethodSync(
 		return;
 	}
 
+	std::string ip_port=reservation->Endpoint(); // 从预留名额取得目标实例。
 	std::string target_ip;
 	std::uint16_t target_port=0;
 	std::string borrow_error;
@@ -790,12 +801,13 @@ void RpcChannel::CallMethodSync(
 	bool used_fallback=false;
 	// No request bytes have been sent. Permit at most one different endpoint.
 	if(client_fd==-1&&borrow_failure.can_failover()){
-		const auto alternative=ServiceDiscovery::GetInstance().GetAlternativeNode(
+		reservation.reset(); // 未发送任何字节，归还首选的本地预算。
+		reservation=ServiceDiscovery::GetInstance().ReserveNode(
 			service_name,route_key,ip_port);
-		if(!alternative.empty()){
+		if(reservation){
 			const auto primary_error=borrow_error;
 			fallback_attempted.fetch_add(1,std::memory_order_relaxed);
-			client_fd=borrow_endpoint(alternative);
+			client_fd=borrow_endpoint(reservation->Endpoint()); // 备用节点也必须先预留。
 			if(client_fd!=-1){
 				used_fallback=true;
 				fallback_connected.fetch_add(1,std::memory_order_relaxed);
@@ -805,6 +817,7 @@ void RpcChannel::CallMethodSync(
 		}
 	}
 	if(client_fd==-1){
+		reservation.reset(); // 建连失败在返回前释放。
 		set_failed(borrow_error);
 		if(done!=nullptr){done->Run();}
 		return;
@@ -970,6 +983,7 @@ void RpcChannel::CallMethodSync(
 		fallback_completed.fetch_add(1,std::memory_order_relaxed);
 	}
 
+	reservation.reset(); // 同步调用在最终完成后归还。
 	if(done!=nullptr){
 		done->Run();
 	}

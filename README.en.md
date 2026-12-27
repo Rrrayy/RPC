@@ -174,7 +174,7 @@ Compose uses `test.docker.conf` and the fixed subnet `172.30.0.0/24`. If it conf
 
 ### Automated and integration tests
 
-The following targets are built by CMake. No CTest suite is currently registered, so run each executable directly:
+Capacity, reconnect, Controller, hash alternative and connection pool regressions are registered with CTest. Run `ctest --test-dir build --output-on-failure`.
 
 ```bash
 cmake --build build --target controller_test config_test hash_alternative_test pool_borrow_test reconnect_test cluster_test_server cluster_test_client -j"$(nproc)"
@@ -238,6 +238,20 @@ This is a synchronous benchmark, not an async throughput measurement or a cross-
 ```
 
 ## Current limitations
+
+### Capacity control
+
+Startup options are `rpc_workers=100` (1–4096), `rpc_queue_limit=200` (zero disables waiting), `rpc_input_bytes=67108864`, `rpc_output_bytes=8388608`, `rpc_client_node_limit=1024`, and `rpc_client_soft_percent=80` (1–100). Per-endpoint overrides use `rpc_node_limit.IP:PORT` and `rpc_node_weight.IP:PORT`, with weight defaulting to one.
+
+Consistent hashing supplies the preferred endpoint. At its local soft threshold, sample at most two different alternatives and prefer lower local in-flight requests divided by weight. Reserve capacity atomically. If alternatives cannot admit, the preferred endpoint may use its remaining hard capacity. Selection considers at most three distinct endpoints, with a snapshot traversal to filter candidates. Hot-key spillover provides soft affinity.
+
+Endpoint accounting is shared across Channels and services within a client process. Server admission independently bounds all clients. A full queue or exhausted input budget returns code `6 SERVER_OVERLOADED` before business execution. Business exceptions return `7 BUSINESS_EXCEPTION`. Responses preserve request IDs. Local capacity exhaustion or absent candidates returns `CLIENT_CAPACITY_EXHAUSTED_OR_NO_NODE`. Overload errors are surfaced without automatic replay.
+
+Execution permits remain held through asynchronous completion and response delivery to the owning IO loop. Input limits count accepted wire bytes. Applications remain responsible for their own allocations. Per-connection output overflow closes the connection. Static weights and process-local counts do not provide global real-time load telemetry.
+
+Services must eventually invoke `done` once for asynchronous work and abandon later callbacks when throwing. Executor shutdown drains accepted work and may wait indefinitely for a service that never completes. Deadlines, cancellation, global load feedback and server connection-count limits remain future work.
+
+With a local ZooKeeper ready, build `capacity_test`, `capacity_rpc_test`, and `reconnect_test`, then run CTest and `python3 test/capacity_integration.py --build build`. The integration harness covers asynchronous permit lifetime, admission across clients, input rejection, exception recovery, output overflow, public Stub calls, and two-node hot-key spillover. Historical throughput figures do not measure this capacity policy.
 
 - **Call control:** Framework-level deadlines, cancellation, automatic retries of sent requests, and idempotency guarantees are not implemented. Only the synchronous path can try one alternate node for eligible connection failures before sending; the async path does not perform this reselection. Example wait timeouts do not cancel outstanding RPCs.
 - **Concurrency and lifetime:** Each async connection has a reader thread. Keep callbacks short and non-throwing to avoid blocking reads. Responses and controllers must remain alive until callbacks finish. Destroying a Channel from its own callback, or destroying it concurrently with new calls, is unsupported.

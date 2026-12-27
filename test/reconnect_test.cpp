@@ -23,6 +23,8 @@ struct ReconnectTest{ // 只模拟连接切换，不需要启动注册中心。
 		const std::string endpoint="127.0.0.1:8000"; // 重连后地址保持不变。
 		auto old_link=std::make_shared<Connection>(endpoint,"127.0.0.1",8000,-1); // 无实际网络读写。
 		auto old_request=std::make_shared<Request>(Request{1,old_link,&old_status,nullptr,&old_done}); // 旧请求。
+		auto old_node=std::make_shared<RpcNodeLoad::Node>(endpoint,1,1,1); // 验证断连名额释放。
+		old_request->reservation=RpcNodeLoad::Acquire(old_node,1); // 名额归 pending 生命周期管理。
 		if(!channel.RegisterPendingRequest(old_request)){ // 先建立旧请求。
 			return 1; // 登记失败时不能继续测试。
 		}
@@ -43,6 +45,7 @@ struct ReconnectTest{ // 只模拟连接切换，不需要启动注册中心。
 		bool inserted=channel.RegisterPendingRequest(new_request); // 将新请求放入同一张表。
 		registered.set_value(); // 放行旧线程。
 		reader.join(); // 等待清理与回调结束。
+		if(old_node->inflight.load()!=0){return 6;} // 断连回调前必须归还。
 		if(channel.connections.count(endpoint)!=1){ // 新连接必须仍可按地址查到。
 			std::cerr<<"replacement connection removed\n"; // 定位映射误删。
 			return 5; // 报告连接表错误。
