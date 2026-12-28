@@ -46,6 +46,7 @@ private:
 		google::protobuf::RpcController* controller;
 		google::protobuf::Message* response;
 		google::protobuf::Closure* done;
+		std::shared_ptr<RpcNodeLoad::Reservation> reservation; // 随请求最终完成归还名额。
 	};
 
 		struct ConnectionState {

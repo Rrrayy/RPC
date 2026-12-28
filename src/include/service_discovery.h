@@ -3,6 +3,7 @@
 
 #include "zookeeperutil.h"
 #include "consistent_hash.h"
+#include "rpc_capacity.h" // 共享物理节点的在途预算。
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -18,6 +19,7 @@ public:
     std::string GetTargetNode(const std::string &service_name, const std::string &key);
 	std::string GetAlternativeNode(const std::string& service_name,const std::string& key,
 		const std::string& excluded_node);
+	std::shared_ptr<RpcNodeLoad::Reservation> ReserveNode(const std::string& service_name,const std::string& key,const std::string& excluded=""); // 选点并原子预留。
 
 private:
     ServiceDiscovery() = default;
@@ -29,6 +31,9 @@ private:
     std::once_flag m_init_flag;
     std::unordered_map<std::string, std::unique_ptr<ConsistentHash>> m_chash_map; 
     std::unordered_map<std::string, std::vector<std::string>> m_nodes_cache;      
+	std::unordered_map<std::string,std::shared_ptr<const RpcNodeLoad::Nodes>> capacity_nodes; // 每服务不可变节点快照。
+	std::unordered_map<std::string,std::weak_ptr<RpcNodeLoad::Node>> physical_nodes; // 跨服务共享端点预算，离线后不永久占内存。
+	void UpdateCapacityLocked(const std::string& service_name,const std::vector<std::string>& endpoints); // 已持有发现写锁。
     
     
     std::shared_timed_mutex m_rw_mtx; 
