@@ -118,9 +118,14 @@ void test_pool_wait_and_wakeup(RpcConnectPool& pool){
 
 	require(
 		timeout_result==-1&&
-		timeout_failure.error==BorrowError::pool_full,
+		timeout_failure.error==BorrowError::pool_full&&timeout_failure.system_error==ETIMEDOUT,
 		"borrow must return pool_full when no connection is returned before timeout"
 	);
+	BorrowFailure deadline_failure; // 检查绝对 deadline 重载。
+	const auto deadline_start=std::chrono::steady_clock::now(); // 总预算起点。
+	const int deadline_result=pool.BorrowConnection("127.0.0.1",port,deadline_start+std::chrono::milliseconds(30),&deadline_failure); // 池满时沿用绝对截止点。
+	require(deadline_result==-1&&deadline_failure.error==BorrowError::pool_full&&deadline_failure.system_error==ETIMEDOUT,"absolute pool deadline failed"); // 超时原因明确。
+	require(std::chrono::steady_clock::now()-deadline_start<std::chrono::milliseconds(200),"absolute pool deadline was reset"); // 等待不重置完整预算。
 
 	std::atomic<bool> waiter_started{false};
 	int waiter_result=-1;

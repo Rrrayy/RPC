@@ -12,7 +12,9 @@
 #include <atomic>
 #include <thread>	
 #include <utility>
+#include <chrono>
 #include <google/protobuf/service.h>
+#include "rpc_deadline.h" // 整条 RPC 共用一个单调时钟截止点。
 
 #include "service_discovery.h"
 
@@ -39,6 +41,7 @@ public:
 
 private:
 	friend struct ReconnectTest; // 允许测试固定旧连接清理与新请求登记的先后顺序。
+	friend struct DeadlineTest; // 允许测试 deadline 与响应争抢领取权。
 	struct ConnectionState; // 请求只需持有连接指针，完整定义在下方。
 	struct PendingRequest {
 		std::uint64_t request_id;
@@ -47,6 +50,7 @@ private:
 		google::protobuf::Message* response;
 		google::protobuf::Closure* done;
 		std::shared_ptr<RpcNodeLoad::Reservation> reservation; // 随请求最终完成归还名额。
+		RpcDeadline deadline=RpcDeadline::max(); // 等待响应时仍使用原调用预算。
 	};
 
 		struct ConnectionState {
@@ -54,7 +58,7 @@ private:
 			std::string target_ip;
 			std::uint16_t target_port;
 			int file_descriptor;
-			std::mutex write_mutex;
+			std::timed_mutex write_mutex; // 写入排队也必须服从本次调用 deadline。
 			std::atomic<bool> stopped;
 			std::atomic<bool> returned_to_pool;
 			std::thread reader_thread;
@@ -80,30 +84,37 @@ private:
 		google::protobuf::RpcController* controller,
 		const google::protobuf::Message* request,
 		google::protobuf::Message* response,
-		google::protobuf::Closure* done
+		google::protobuf::Closure* done,
+		RpcDeadline deadline
 	);
 	void CallMethodAsync(
 		const google::protobuf::MethodDescriptor* method,
 		google::protobuf::RpcController* controller,
 		const google::protobuf::Message* request,
 		google::protobuf::Message* response,
-		google::protobuf::Closure* done
+		google::protobuf::Closure* done,
+		RpcDeadline deadline
 	);
-	std::shared_ptr<ConnectionState> GetOrCreateConnection(const std::string& endpoint);
+	std::shared_ptr<ConnectionState> GetOrCreateConnection(const std::string& endpoint,RpcDeadline deadline);
 
 	void ReaderLoop(const std::shared_ptr<ConnectionState>& connection);
 	
 	ssize_t send_exact(
 		int file_descriptor,
 		const char* buffer,
-		std::size_t size
+		std::size_t size,
+		RpcDeadline deadline
 	);
 
 	ssize_t recv_exact(
 		int file_descriptor,
 		char* buffer,
-		std::size_t size
+		std::size_t size,
+		RpcDeadline deadline
 	);
+
+	std::vector<std::shared_ptr<PendingRequest>> TakeExpiredRequests(const std::shared_ptr<ConnectionState>& connection,RpcDeadline now,bool all);
+	RpcDeadline NextPendingDeadline(const std::shared_ptr<ConnectionState>& connection);
 
 	std::mutex pending_mutex;
 	std::unordered_map<std::uint64_t,std::shared_ptr<PendingRequest>> pending_requests;

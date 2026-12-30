@@ -174,10 +174,10 @@ Compose uses `test.docker.conf` and the fixed subnet `172.30.0.0/24`. If it conf
 
 ### Automated and integration tests
 
-Capacity, reconnect, Controller, hash alternative and connection pool regressions are registered with CTest. Run `ctest --test-dir build --output-on-failure`.
+Capacity, deadline, reconnect, Controller, hash alternative and connection pool regressions are registered with CTest. Run `ctest --test-dir build --output-on-failure`.
 
 ```bash
-cmake --build build --target controller_test config_test hash_alternative_test pool_borrow_test reconnect_test cluster_test_server cluster_test_client -j"$(nproc)"
+cmake --build build --target controller_test config_test hash_alternative_test pool_borrow_test reconnect_test deadline_test cluster_test_server cluster_test_client -j"$(nproc)"
 ./build/controller_test
 ./build/hash_alternative_test
 ./build/pool_borrow_test
@@ -241,7 +241,7 @@ This is a synchronous benchmark, not an async throughput measurement or a cross-
 
 ### Capacity control
 
-Startup options are `rpc_workers=100` (1–4096), `rpc_queue_limit=200` (zero disables waiting), `rpc_input_bytes=67108864`, `rpc_output_bytes=8388608`, `rpc_client_node_limit=1024`, and `rpc_client_soft_percent=80` (1–100). Per-endpoint overrides use `rpc_node_limit.IP:PORT` and `rpc_node_weight.IP:PORT`, with weight defaulting to one.
+Startup options are `rpc_call_timeout_ms=5000` (1–3600000), `rpc_workers=100` (1–4096), `rpc_queue_limit=200` (zero disables waiting), `rpc_input_bytes=67108864`, `rpc_output_bytes=8388608`, `rpc_client_node_limit=1024`, and `rpc_client_soft_percent=80` (1–100). Per-endpoint overrides use `rpc_node_limit.IP:PORT` and `rpc_node_weight.IP:PORT`, with weight defaulting to one.
 
 Consistent hashing supplies the preferred endpoint. At its local soft threshold, sample at most two different alternatives and prefer lower local in-flight requests divided by weight. Reserve capacity atomically. If alternatives cannot admit, the preferred endpoint may use its remaining hard capacity. Selection considers at most three distinct endpoints, with a snapshot traversal to filter candidates. Hot-key spillover provides soft affinity.
 
@@ -249,11 +249,13 @@ Endpoint accounting is shared across Channels and services within a client proce
 
 Execution permits remain held through asynchronous completion and response delivery to the owning IO loop. Input limits count accepted wire bytes. Applications remain responsible for their own allocations. Per-connection output overflow closes the connection. Static weights and process-local counts do not provide global real-time load telemetry.
 
-Services must eventually invoke `done` once for asynchronous work and abandon later callbacks when throwing. Executor shutdown drains accepted work and may wait indefinitely for a service that never completes. Deadlines, cancellation, global load feedback and server connection-count limits remain future work.
+One absolute monotonic deadline starts at client `CallMethod` entry and is shared by ZooKeeper session/cache-miss lookup, connection-pool waiting, TCP connect, write-lock waiting, send, synchronous receive, and asynchronous pending response. Expiry removes an async pending call and invokes its callback once. A complete late frame is discarded and the reader continues. If only part of a response frame has arrived at expiry, the client closes that connection and fails its other pending calls because the next frame boundary cannot be recovered safely. Partial frames also have a five-second assembly bound. Expiry does not cancel work already executing on the server and does not trigger automatic retry.
 
-With a local ZooKeeper ready, build `capacity_test`, `capacity_rpc_test`, and `reconnect_test`, then run CTest and `python3 test/capacity_integration.py --build build`. The integration harness covers asynchronous permit lifetime, admission across clients, input rejection, exception recovery, output overflow, public Stub calls, and two-node hot-key spillover. Historical throughput figures do not measure this capacity policy.
+Services must eventually invoke `done` once for asynchronous work and abandon later callbacks when throwing. Executor shutdown drains accepted work and may wait indefinitely for a service that never completes. Remote cancellation, global load feedback and server connection-count limits remain future work.
 
-- **Call control:** Framework-level deadlines, cancellation, automatic retries of sent requests, and idempotency guarantees are not implemented. Only the synchronous path can try one alternate node for eligible connection failures before sending; the async path does not perform this reselection. Example wait timeouts do not cancel outstanding RPCs.
+With a local ZooKeeper ready and no other active `/UserServiceRpc` instances, build `capacity_test`, `capacity_rpc_test`, `deadline_test`, and `reconnect_test`, then run CTest and `python3 test/capacity_integration.py --build build`. The harness only reads ZooKeeper state and waits for prior test ephemerals to disappear. It covers admission, public Stub calls, synchronous and asynchronous deadlines, late-frame discard, same-connection reuse, and two-node hot-key spillover. Historical throughput figures do not measure these policies.
+
+- **Call control:** Sync and async RPCs have a process-configured total deadline. It stops client waiting but does not cancel server work or retry sent requests. Cancellation and idempotency guarantees are not implemented. Only the synchronous path can try one alternate node for eligible connection failures before sending; the async path does not perform this reselection.
 - **Concurrency and lifetime:** Each async connection has a reader thread. Keep callbacks short and non-throwing to avoid blocking reads. Responses and controllers must remain alive until callbacks finish. Destroying a Channel from its own callback, or destroying it concurrently with new calls, is unsupported.
 - **Resource reclamation:** Disconnected connection states are retained until Channel destruction and thread joining. Long-running resource growth under frequent reconnects needs improvement, as do connection-generation isolation and failure-race validation.
 - **Operations and security:** The current connection path uses IPv4. TLS, authentication, rate limiting, backpressure, health checks, and complete session-expiration recovery remain incomplete.

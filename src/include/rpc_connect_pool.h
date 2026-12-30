@@ -12,6 +12,7 @@
 #include<cstddef>
 #include<map>
 #include"LockFreeQueue.h"
+#include "rpc_deadline.h" // 连接借用和建立沿用调用总期限。
 
 enum class BorrowError{none,pool_full,socket_failed,connect_failed};
 
@@ -38,6 +39,7 @@ public:
     static RpcConnectPool &GetInstance();
 
     int BorrowConnection(const std::string &ip,uint16_t port,BorrowFailure* failure=nullptr,std::chrono::milliseconds wait_timeout=std::chrono::milliseconds(50));
+    int BorrowConnection(const std::string& ip,std::uint16_t port,RpcDeadline deadline,BorrowFailure* failure=nullptr); // 不重新开始等待预算。
     std::map<std::string,std::uint64_t> GetFailureCounts();
     void ReturnConnection(const std::string &ip , uint16_t port ,int fd ,bool is_bad = false);
     void WarmUp(const std::string &ip , uint16_t port ,int count);

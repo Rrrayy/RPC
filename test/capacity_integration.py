@@ -60,6 +60,13 @@ def response(connection): # 解析足够的响应字段。
 
 def run(build): # 需要本地 ZooKeeper 监听 2181。
 	binary=str(pathlib.Path(build).resolve()/"capacity_rpc_test") # 使用本次构建结果。
+	reset_deadline=time.monotonic()+8 # 等待上一轮测试进程关闭自己的临时节点。
+	while True: # 只读检查，不改动共享注册中心中的节点。
+		check=subprocess.run(["/usr/share/zookeeper/bin/zkCli.sh","-server","127.0.0.1:2181"],input="ls /UserServiceRpc\nquit\n",capture_output=True,text=True,timeout=5) # 查看测试服务子节点。
+		check_output=check.stdout+check.stderr # CLI 输出位于不同流，统一检查。
+		if "Node does not exist: /UserServiceRpc" in check_output or "[]" in check_output:break # 没有遗留服务即可开始。
+		if check.returncode!=0 or time.monotonic()>=reset_deadline:raise RuntimeError("capacity integration requires an idle UserServiceRpc ZooKeeper namespace") # 有其他运行节点时安全停止。
+		time.sleep(0.1) # 给刚退出的测试服务会话时间清理临时节点。
 	with tempfile.TemporaryDirectory(prefix="rpc-capacity-") as directory: # 独立测试目录。
 		root=pathlib.Path(directory) # 所有门和配置均在此目录。
 		gate=root/"release" # 文件存在代表结束业务等待。
@@ -122,6 +129,10 @@ def run(build): # 需要本地 ZooKeeper 监听 2181。
 				assert result.returncode==0,result.stdout+result.stderr # 公开路径不得漏释放名额。
 				print("wire overload, IDs, recovery, invalid input, exception, output limit passed") # 简洁结果。
 				print(result.stdout.strip()) # 公开调用验证结果。
+				client.write_text(settings+"rpc_call_timeout_ms=250\ncapacity_test_mode=deadline-client\n") # 小总预算驱动同步和异步超时。
+				result=subprocess.run([binary,"-i",str(client)],capture_output=True,text=True,timeout=12) # deadline、迟到帧与连接复用。
+				assert result.returncode==0,result.stdout+result.stderr # 检查真实公开调用路径。
+				print(result.stdout.strip()) # 简洁显示验收结果。
 				probe=socket.socket() # 分配第二节点端口。
 				probe.bind(("127.0.0.1",0)) # 避免写死测试端口。
 				second_port=probe.getsockname()[1] # 保存端点。

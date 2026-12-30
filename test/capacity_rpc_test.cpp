@@ -19,6 +19,11 @@ class CapacityService final:public fixbug::UserServiceRpc{ // 仅测试使用的
 public:
 	CapacityService(std::string address,std::string gate_path):endpoint(std::move(address)),gate(std::move(gate_path)){} // 配置受控输入。
 	void login(google::protobuf::RpcController*,const fixbug::LoginRequst* request,fixbug::LoginResponse* response,google::protobuf::Closure* done)override{ // 走真实 Provider 分发。
+		if(request->username()=="slow"){std::this_thread::sleep_for(std::chrono::milliseconds(600));response->set_errcode(0);response->set_msg(endpoint);done->Run();return;} // 同步业务超时后才返回。
+		if(request->username()=="late"){ // 异步响应晚于客户端期限。
+			std::thread([response,done,address=endpoint](){std::this_thread::sleep_for(std::chrono::milliseconds(500));response->set_errcode(0);response->set_msg(address);done->Run();}).detach(); // 在同一连接后续请求之后返回。
+			return; // 保持异步业务契约。
+		}
 		if(request->username()=="async"){ // 方法返回后仍持有执行授权。
 			std::thread([response,done,path=gate,address=endpoint](){ // 模拟异步业务拥有 done。
 				const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10); // 测试必须有界。
@@ -57,6 +62,7 @@ struct Completion final:google::protobuf::Closure{ // 保持对象直到回调�
 		std::unique_lock<std::mutex> lock(mutex); // 保护谓词。
 		return changed.wait_for(lock,std::chrono::seconds(5),[&](){return done;})&&calls==1; // 防止回调丢失或重复。
 	}
+	int Calls(){std::lock_guard<std::mutex> lock(mutex);return calls;} // 线程安全读取回调次数。
 };
 
 int main(int argc,char** argv){ // 模式通过配置区分。
@@ -68,6 +74,21 @@ int main(int argc,char** argv){ // 模式通过配置区分。
 		provider.Run();return 0; // 由外部驱动结束测试服务。
 	}
 	try{ // 客户端通过实际 Channel 和 Stub 调用。
+		if(config.Load("capacity_test_mode")=="deadline-client"){ // 验证真实同步超时和迟到异步帧。
+			RpcChannel deadline_channel;fixbug::UserServiceRpc_Stub deadline_stub(&deadline_channel); // 同连接允许多请求在途。
+			RpcController sync_status;fixbug::LoginRequst slow_request;fixbug::LoginResponse slow_response;slow_request.set_username("slow"); // 业务会运行超过期限。
+			const auto started=std::chrono::steady_clock::now();deadline_stub.login(&sync_status,&slow_request,&slow_response,nullptr);const auto elapsed=std::chrono::steady_clock::now()-started; // 测量端到端阻塞。
+			if(!sync_status.Failed()||sync_status.ErrorText()!="RPC_DEADLINE_EXCEEDED"||elapsed>std::chrono::milliseconds(500)){throw std::runtime_error("synchronous call exceeded deadline");} // 不应等业务的 600ms。
+			std::this_thread::sleep_for(std::chrono::milliseconds(400)); // 等超时请求的服务端业务自然结束。
+			RpcController late_status;fixbug::LoginRequst late_request,normal_request;fixbug::LoginResponse late_response,normal_response;Completion late_done;late_request.set_username("late");normal_request.set_username("normal"); // 第一条 async 响应延迟返回。
+			deadline_stub.login(&late_status,&late_request,&late_response,&late_done); // 在同一连接登记带 deadline 的请求。
+			if(!late_done.Wait()||late_status.ErrorText()!="RPC_DEADLINE_EXCEEDED"){throw std::runtime_error("asynchronous deadline callback missing");} // 期限路径必须一次完成。
+			std::this_thread::sleep_for(std::chrono::milliseconds(400)); // 等待完整迟到帧抵达并被丢弃。
+			if(late_done.Calls()!=1){throw std::runtime_error("late response repeated the timeout callback");} // 迟到帧不能重复完成。
+			Completion recovered_done;RpcController recovered_status;deadline_stub.login(&recovered_status,&normal_request,&normal_response,&recovered_done); // 同连接处理迟到帧后的新请求。
+			if(!recovered_done.Wait()||recovered_status.Failed()){throw std::runtime_error("connection did not recover after late response: "+recovered_status.ErrorText());} // 验证继续读帧。
+			std::cout<<"sync deadline, async deadline, late frame discard and connection reuse passed\n";return 0; // 公开通路验收通过。
+		}
 		if(config.Load("capacity_test_mode")=="routing"){ // 使用真实发现快照验证同一个哈希 key 的分流。
 			ServiceDiscovery::GetInstance().Init(); // 与普通 RPC 相同的初始化。
 			auto& discovery=ServiceDiscovery::GetInstance(); // 进程共享节点名额。
