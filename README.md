@@ -174,10 +174,10 @@ Compose 使用 `test.docker.conf` 和固定子网 `172.30.0.0/24`。如与本机
 
 ### 自动化与集成测试
 
-以下目标由 CMake 构建。容量、重连、Controller、哈希备用节点和连接池测试已注册到 CTest，可运行 `ctest --test-dir build --output-on-failure`。
+以下目标由 CMake 构建。容量、deadline、重连、Controller、哈希备用节点和连接池测试已注册到 CTest，可运行 `ctest --test-dir build --output-on-failure`。
 
 ```bash
-cmake --build build --target controller_test config_test hash_alternative_test pool_borrow_test reconnect_test cluster_test_server cluster_test_client -j"$(nproc)"
+cmake --build build --target controller_test config_test hash_alternative_test pool_borrow_test reconnect_test deadline_test cluster_test_server cluster_test_client -j"$(nproc)"
 ./build/controller_test
 ./build/hash_alternative_test
 ./build/pool_borrow_test
@@ -191,6 +191,7 @@ cmake --build build --target controller_test config_test hash_alternative_test p
 | `hash_alternative_test` | 一致性哈希备用节点选择边界 |
 | `pool_borrow_test` | 连接池借用失败后的状态恢复 |
 | `reconnect_test` | 同地址重连请求隔离，以及响应、断连、发送失败并发竞争时回调恰好执行一次 |
+| `deadline_test` | deadline 与响应竞争，以及半长度字段和半响应体期限处理 |
 | `capacity_test` | 数量与字节准入、异步许可、并发预留、权重候选和撤压恢复 |
 | `capacity_rpc_test` / `capacity_integration.py` | 真实 TCP 与公开 Stub、ZooKeeper、多客户端满载、热点分流和恢复 |
 | `cluster_test_server` / `cluster_test_client` | 双实例请求分布、节点下线及恢复期间的路由行为 |
@@ -247,6 +248,7 @@ QPS 来自同步压测，不代表异步吞吐量，也不构成跨环境性能�
 
 | 配置 | 默认值 | 含义 |
 |---|---:|---|
+| `rpc_call_timeout_ms` | 5000 | 每次同步或异步 RPC 的总 deadline，范围 1～3600000 ms |
 | `rpc_workers` | 100 | 执行槽和业务线程数，范围 1～4096 |
 | `rpc_queue_limit` | 200 | 等待数量，0 表示无等待队列 |
 | `rpc_input_bytes` | 67108864 | 已接受任务的输入线格式总字节 |
@@ -262,9 +264,11 @@ QPS 来自同步压测，不代表异步吞吐量，也不构成跨环境性能�
 
 服务端执行槽保留至异步 `done` 和响应 IO 回投完成，队列满时不等待空位。输入预算针对线格式字节，业务自行创建的大对象还需业务约束。发送缓冲超限时关闭连接。节点权重为静态配置，客户端计数覆盖本进程压力，多客户端总准入由服务端独立约束。
 
-业务必须遵循 Protobuf 回调契约，正常异步工作最终调用一次 `done`，抛异常时放弃后续回调。关闭执行器会排空已接受任务，业务永久不完成时仍可能阻止关闭。完整 deadline、取消、全局实时负载反馈和服务器连接数量上限仍待实现。
+deadline 从客户端 `CallMethod` 入口开始，服务发现会话及 cache miss 查询、连接池等待、TCP 建连、写锁排队、发送、同步响应等待和异步 pending 共用同一单调时钟截止点。异步期限到达时从 pending 表领取请求，回调只执行一次。迟到的完整响应被丢弃，读取线程继续处理后续帧。若期限到达时响应帧只收到一部分，客户端关闭该连接并失败同连接其他请求，因为后续帧边界无法安全恢复。连接半帧另有 5 秒组帧上限。deadline 不撤销已经到达服务端的业务，也不自动重试。
 
-在本机 ZooKeeper 已就绪的 Linux 环境可执行真实协议验收。
+业务必须遵循 Protobuf 回调契约，正常异步工作最终调用一次 `done`，抛异常时放弃后续回调。关闭执行器会排空已接受任务，业务永久不完成时仍可能阻止关闭。远端取消、全局实时负载反馈和服务器连接数量上限仍待实现。
+
+在本机 ZooKeeper 已就绪且 `/UserServiceRpc` 没有其他活动实例的 Linux 环境可执行真实协议验收。integration harness 只读检查并等待上轮测试的临时节点消失，不删除注册中心节点。它还覆盖同步超时、异步超时、迟到帧丢弃和连接复用。
 
 ```bash
 cmake --build build --target capacity_test capacity_rpc_test reconnect_test -j"$(nproc)"
@@ -272,9 +276,9 @@ ctest --test-dir build --output-on-failure
 python3 test/capacity_integration.py --build build
 ```
 
-验收覆盖异步方法提前返回后仍占执行槽、跨客户端总量限制、输入字节拒绝、异常恢复、输出超限关闭、公开同步和异步名额复用，以及两个真实节点的相同 key 分流。测试服务使用独立进程和临时配置。本轮在 Debian 12、GCC 12.2、Protobuf 3.21.12 下完成 Debug 与 Release 全量构建，两个构建的 5 项 CTest 与真实 RPC 集成均通过。容量与重连测试分别重复 50 次通过，AddressSanitizer、UndefinedBehaviorSanitizer 与泄漏检查下两项测试通过。性能数据需在固定环境另行对照，现有历史 QPS 不代表本轮容量策略的性能。
+验收覆盖异步方法提前返回后仍占执行槽、跨客户端总量限制、输入字节拒绝、异常恢复、输出超限关闭、公开同步和异步名额复用、deadline 竞争、迟到帧处理，以及两个真实节点的相同 key 分流。测试服务使用独立进程和临时配置。当前 Debian 12、GCC 12.2、Protobuf 3.21.12 环境下，Debug 与 Release 全量构建、6 项 CTest 和真实 RPC 集成均通过。deadline、capacity、reconnect 三项竞争测试各重复 30 次通过。性能数据需在固定环境另行对照，现有历史 QPS 不代表本轮策略的性能。
 
-- **调用控制**：尚未实现框架级请求 deadline、取消、已发送请求自动重试或幂等保障。同步路径仅对发送前的特定建连故障尝试一次备用节点；异步路径不支持该重选。示例中的等待超时不等于取消在途 RPC。
+- **调用控制**：同步与异步 RPC 设有进程配置的总 deadline。它结束客户端等待，不会取消服务端已经开始的业务，也不触发已发送请求重试。远端取消、幂等保障未实现。同步路径仅对发送前的特定建连故障尝试一次备用节点；异步路径不支持该重选。
 - **并发与生命周期**：每条异步连接使用一个读取线程；回调应简短且不抛出异常，避免阻塞读取。响应对象和控制器必须存活至回调完成；不支持回调中销毁自身 Channel，或析构与新调用并发进行。
 - **资源回收**：断连状态保留到 Channel 析构并 `join`；频繁重连的长期资源增长仍需完善。连接代际隔离和故障竞争路径需要进一步验证。
 - **服务治理与安全**：当前连接路径使用 IPv4；TLS、鉴权、限流、背压、健康检查和完整的会话过期恢复尚未完善。

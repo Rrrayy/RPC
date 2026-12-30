@@ -73,7 +73,7 @@ void RpcProvider::Run(){
 		CapacityOption(config,"rpc_input_bytes",64*1024*1024)); // 已接受请求的输入预算。
 	output_limit=CapacityOption(config,"rpc_output_bytes",8*1024*1024); // 缓慢接收端的缓冲上限。
     ZkClient zkclient;
-    zkclient.Start();
+	if(!zkclient.Start(std::chrono::steady_clock::now()+std::chrono::seconds(10))){LOG(ERROR)<<"ZooKeeper startup deadline exceeded";executor.Stop();return;} // 注册中心未就绪时不启动服务监听。
     for(auto &sp : service_map){
         std::string service_path = "/"+sp.first;
         zkclient.Create(service_path.c_str(),nullptr,0);

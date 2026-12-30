@@ -2,6 +2,11 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <cerrno>
+#include <fcntl.h> // 临时将新连接设为非阻塞。
+#include <poll.h> // 建连使用调用的剩余预算。
+#include <algorithm> // 限制 poll 参数。
+#include <climits> // 限制毫秒等待范围。
+#include <cstdint> // 定义整数范围类型。
 #include <sys/socket.h>
 #include <unistd.h>
 #include "rpc_logger.h"
@@ -104,6 +109,10 @@ void RpcConnectPool::WarmUp(const std::string &ip, uint16_t port, int count) {
 }
 
 int RpcConnectPool::BorrowConnection(const std::string& ip,uint16_t port,BorrowFailure* failure,std::chrono::milliseconds wait_timeout){
+	return BorrowConnection(ip,port,std::chrono::steady_clock::now()+wait_timeout,failure); // 兼容旧接口。
+}
+
+int RpcConnectPool::BorrowConnection(const std::string& ip,std::uint16_t port,RpcDeadline deadline,BorrowFailure* failure){
 	const std::string key=ip+":"+std::to_string(port);
 
 	if(failure!=nullptr){
@@ -136,12 +145,11 @@ int RpcConnectPool::BorrowConnection(const std::string& ip,uint16_t port,BorrowF
 		}
 	}
 
-	const auto deadline=std::chrono::steady_clock::now()+wait_timeout;
-
 	while(true){
 		std::unique_lock<std::mutex> lock(m_global_mtx);
 
 		int fd=-1;
+		if(std::chrono::steady_clock::now()>=deadline){lock.unlock();return fail(BorrowError::pool_full,ETIMEDOUT);} // 到期后连空闲连接也不再分配。
 
 		if(bucket->free_fds->pop(fd)){
 			return fd;
@@ -151,7 +159,7 @@ int RpcConnectPool::BorrowConnection(const std::string& ip,uint16_t port,BorrowF
 			bucket->active_count.fetch_add(1,std::memory_order_relaxed);
 			lock.unlock();
 
-			fd=socket(AF_INET,SOCK_STREAM,0);
+			fd=socket(AF_INET,SOCK_STREAM|SOCK_NONBLOCK,0); // connect 不能阻塞越过 deadline。
 
 			if(fd==-1){
 				const int system_error=errno;
@@ -174,11 +182,29 @@ int RpcConnectPool::BorrowConnection(const std::string& ip,uint16_t port,BorrowF
 			address.sin_port=htons(port);
 			address.sin_addr.s_addr=inet_addr(ip.c_str());
 
-			if(connect(fd,reinterpret_cast<struct sockaddr*>(&address),sizeof(address))==0){
-				return fd;
+			int connection_result=connect(fd,reinterpret_cast<struct sockaddr*>(&address),sizeof(address)); // 非阻塞建连。
+			int system_error=errno; // 保存首次 errno。
+			if(connection_result<0&&system_error==EINPROGRESS){ // 等待握手结束。
+				pollfd descriptor{fd,POLLOUT,0}; // 观察连接完成。
+				for(;;){ // EINTR 后继续使用绝对截止点。
+					const auto now=std::chrono::steady_clock::now(); // 读取剩余预算。
+					if(now>=deadline){system_error=ETIMEDOUT;break;} // 不开始过期等待。
+					const auto remaining=std::chrono::ceil<std::chrono::milliseconds>(deadline-now).count(); // 计算剩余毫秒。
+					const int wait_ms=static_cast<int>(std::min<std::int64_t>(remaining,INT_MAX)); // 限制 poll 参数。
+					const int ready=poll(&descriptor,1,wait_ms); // 等待同一预算。
+					if(ready<0&&errno==EINTR){continue;} // 信号中断后重算。
+					if(ready==0){system_error=ETIMEDOUT;break;} // 连接期限耗尽。
+					if(ready<0){system_error=errno;break;} // poll 错误。
+					if(std::chrono::steady_clock::now()>=deadline){system_error=ETIMEDOUT;break;} // 成功事件也不能跨过绝对截止点。
+					socklen_t error_length=sizeof(system_error); // 查询真实 connect 结果。
+					if(getsockopt(fd,SOL_SOCKET,SO_ERROR,&system_error,&error_length)<0){system_error=errno;} // 读取内核连接状态。
+					break;
+				}
+				connection_result=system_error==0?0:-1; // 成功时清除 EINPROGRESS 状态。
 			}
-
-			const int system_error=errno;
+			if(connection_result==0&&std::chrono::steady_clock::now()>=deadline){connection_result=-1;system_error=ETIMEDOUT;} // 即时 connect 也不得越过期限返回。
+			if(connection_result==0){const int flags=fcntl(fd,F_GETFL,0);if(flags>=0){fcntl(fd,F_SETFL,flags&~O_NONBLOCK);}return fd;} // 归还连接前恢复阻塞标志，实际 IO helper 仍用 MSG_DONTWAIT。
+			if(connection_result<0&&system_error!=ETIMEDOUT&&system_error!=EINPROGRESS){/* keep concrete connect error */} // 保留拒绝或网络错误。
 			close(fd);
 
 			{
@@ -204,7 +230,7 @@ int RpcConnectPool::BorrowConnection(const std::string& ip,uint16_t port,BorrowF
 			}
 
 			lock.unlock();
-			return fail(BorrowError::pool_full,0);
+			return fail(BorrowError::pool_full,ETIMEDOUT);
 		}
 	}
 }

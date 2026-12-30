@@ -12,6 +12,9 @@
 #include <utility>
 #include <vector>
 #include <atomic>
+#include <poll.h> // ReaderLoop 按最近 pending deadline 等待。
+#include <climits> // 限制 poll 毫秒参数。
+#include <algorithm> // 选择最近请求与半帧期限。
 #include "rpc_application.h"
 #include "rpc_connect_pool.h"
 #include "rpc_header.pb.h"
@@ -62,6 +65,18 @@ RpcChannel::~RpcChannel(){
 	}
 
 	FailAllPendingRequests("rpc channel closed");
+}
+
+std::vector<std::shared_ptr<RpcChannel::PendingRequest>> RpcChannel::TakeExpiredRequests(const std::shared_ptr<ConnectionState>& connection,RpcDeadline now,bool all){ // 单锁领取已经超时的请求。
+	std::vector<std::shared_ptr<PendingRequest>> expired; // 锁外运行 Controller 和用户回调。
+	{std::lock_guard<std::mutex> lock(pending_mutex);for(auto iter=pending_requests.begin();iter!=pending_requests.end();){if(iter->second->connection==connection&&(all||iter->second->deadline<=now)){expired.push_back(iter->second);iter=pending_requests.erase(iter);}else{++iter;}}} // 领取即决定唯一完成者。
+	return expired; // 所有请求已从全局表移除。
+}
+RpcDeadline RpcChannel::NextPendingDeadline(const std::shared_ptr<ConnectionState>& connection){ // 取得该连接最近的期限。
+	std::lock_guard<std::mutex> lock(pending_mutex); // 与注册和完成同步。
+	RpcDeadline next=RpcDeadline::max(); // 无 pending 时 poll 无限等待 socket。
+	for(const auto& entry:pending_requests){if(entry.second->connection==connection&&entry.second->deadline<next){next=entry.second->deadline;}} // 当前在途扫描。
+	return next; // 不泄露 pending 指针。
 }
 
 bool RpcChannel::RegisterPendingRequest(const std::shared_ptr<PendingRequest>& pending_request)
@@ -158,7 +173,7 @@ void RpcChannel::FailAllPendingRequests(const std::string& reason)
 	}
 }
 
-std::shared_ptr<RpcChannel::ConnectionState> RpcChannel::GetOrCreateConnection(const std::string& endpoint)
+std::shared_ptr<RpcChannel::ConnectionState> RpcChannel::GetOrCreateConnection(const std::string& endpoint,RpcDeadline deadline)
 {
 	{
 		std::lock_guard<std::mutex> lock(connections_mutex);
@@ -201,7 +216,8 @@ std::shared_ptr<RpcChannel::ConnectionState> RpcChannel::GetOrCreateConnection(c
 	int file_descriptor=
 		RpcConnectPool::GetInstance().BorrowConnection(
 			target_ip,
-			target_port
+			target_port,
+			deadline
 		);
 
 	if(file_descriptor==-1){
@@ -261,78 +277,41 @@ void RpcChannel::ReaderLoop(const std::shared_ptr<ConnectionState>& connection)
 	if(connection==nullptr){
 		return;
 	}
-
+	std::string frame_buffer; // 保留半包以便后续可读事件继续拼帧。
+	RpcDeadline partial_frame_deadline=RpcDeadline::max(); // 未完成响应帧不允许无限期占住读取线程。
 	while(!connection->stopped.load()){
-		std::uint32_t network_response_length=0;
-
-		ssize_t length_result=recv_exact(
-			connection->file_descriptor,
-			reinterpret_cast<char*>(
-				&network_response_length
-			),
-			sizeof(network_response_length)
-		);
-
-		if(length_result!=static_cast<ssize_t>(
-			sizeof(network_response_length)
-		)){
-			if(connection->stopped.load()){
-				break;
-			}
-
-			LOG(ERROR)
-				<<"connection reader failed to receive response length: "
-				<<connection->endpoint
-				<<" received_bytes="
-				<<length_result;
-
-			connection->stopped.store(true);
-			break;
+		const RpcDeadline next_deadline=NextPendingDeadline(connection); // 最近请求决定 poll 超时。
+		const RpcDeadline wait_deadline=std::min(next_deadline,partial_frame_deadline); // 半帧也有界。
+		int wait_ms=-1; // 没有 pending 时仅等 socket。
+		if(wait_deadline!=RpcDeadline::max()){const auto now=std::chrono::steady_clock::now();const auto remaining=wait_deadline<=now?0:std::chrono::ceil<std::chrono::milliseconds>(wait_deadline-now).count();wait_ms=static_cast<int>(std::min<std::int64_t>(remaining,INT_MAX));} // 不重置 deadline。
+		pollfd descriptor{connection->file_descriptor,POLLIN,0}; // 读取线程只轮询自己的 fd。
+		const int ready=::poll(&descriptor,1,wait_ms); // 等待响应或最近 deadline。
+		if(ready<0&&errno==EINTR){continue;} // 被信号打断后重新计算。
+		if(ready==0){ // 至少一个请求到期。
+			if(!frame_buffer.empty()){connection->stopped.store(true);break;} // 超时发生于半帧时隔离整条连接。
+			auto expired=TakeExpiredRequests(connection,std::chrono::steady_clock::now(),false); // 每条完整帧之间可独立超时。
+			for(const auto& pending:expired){pending->reservation.reset();if(pending->controller!=nullptr){pending->controller->SetFailed("RPC_DEADLINE_EXCEEDED");}if(pending->done!=nullptr){pending->done->Run();}} // 请求只完成一次，连接保留给其他请求。
+			continue;
 		}
-
-		std::uint32_t response_length=
-			ntohl(network_response_length);
-
-		if(
-			response_length==0||
-			response_length>max_message_length
-		){
-			LOG(ERROR)
-				<<"invalid response length from "
-				<<connection->endpoint
-				<<": "
-				<<response_length;
-			break;
+		if(ready<0||(descriptor.revents&(POLLERR|POLLHUP|POLLNVAL))!=0){ // 连接异常终止。
+			if(!connection->stopped.load()){LOG(ERROR)<<"connection reader poll failed: "<<connection->endpoint;}
+			connection->stopped.store(true);break;
 		}
-
-		std::string response_buffer(
-			response_length,
-			'\0'
-		);
-
-		ssize_t body_result=recv_exact(
-			connection->file_descriptor,
-			response_buffer.data(),
-			response_buffer.size()
-		);
-
-		if(body_result!=static_cast<ssize_t>(
-			response_buffer.size()
-		)){
-			LOG(ERROR)
-				<<"connection reader failed to receive response body: "
-				<<connection->endpoint;
-			break;
-		}
-
-		rpc::RpcResponse rpc_response;
-
-		if(!rpc_response.ParseFromString(response_buffer)){
-			LOG(ERROR)
-				<<"connection reader failed to parse response: "
-				<<connection->endpoint;
-			break;
-		}
+		char input[8192]; // 有界增量读取。
+		const ssize_t received=::recv(connection->file_descriptor,input,sizeof(input),MSG_DONTWAIT); // 不得在 deadline 检查间阻塞。
+		if(received==0){connection->stopped.store(true);break;} // 对端关闭。
+		if(received<0&&(errno==EINTR||errno==EAGAIN||errno==EWOULDBLOCK)){continue;} // 竞争读状态后重试。
+		if(received<0){connection->stopped.store(true);break;} // socket 错误。
+		if(frame_buffer.empty()){partial_frame_deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(5000);} // 独立限制迟到半帧的资源占用。
+		frame_buffer.append(input,static_cast<std::size_t>(received)); // 累积可能的半包或多帧。
+		bool invalid_frame=false; // 只在无法恢复帧边界时断开。
+		while(frame_buffer.size()>=sizeof(std::uint32_t)){ // 尽可能消费所有完整帧。
+			std::uint32_t network_response_length=0;std::memcpy(&network_response_length,frame_buffer.data(),sizeof(network_response_length));const std::uint32_t response_length=ntohl(network_response_length); // 读取网络序帧长。
+			if(response_length==0||response_length>max_message_length){LOG(ERROR)<<"invalid response length from "<<connection->endpoint<<": "<<response_length;invalid_frame=true;break;} // 不能安全跳过非法帧。
+			const std::size_t frame_length=sizeof(network_response_length)+static_cast<std::size_t>(response_length);if(frame_buffer.size()<frame_length){break;} // 留待下次可读事件拼完整。
+			rpc::RpcResponse rpc_response;if(!rpc_response.ParseFromArray(frame_buffer.data()+sizeof(network_response_length),static_cast<int>(response_length))){LOG(ERROR)<<"connection reader failed to parse response: "<<connection->endpoint;invalid_frame=true;break;} // 有完整边界但信封损坏。
+			frame_buffer.erase(0,frame_length); // 完整帧消费后继续处理粘包。
+			if(frame_buffer.empty()){partial_frame_deadline=RpcDeadline::max();} // 只有剩余不完整帧才保留 idle deadline。
 
 		std::shared_ptr<PendingRequest> pending_request=
 			TakePendingRequest(
@@ -345,6 +324,7 @@ void RpcChannel::ReaderLoop(const std::shared_ptr<ConnectionState>& connection)
 				<<rpc_response.request_id();
 			continue;
 		}
+		if(std::chrono::steady_clock::now()>=pending_request->deadline){pending_request->reservation.reset();if(pending_request->controller!=nullptr){pending_request->controller->SetFailed("RPC_DEADLINE_EXCEEDED");}if(pending_request->done!=nullptr){pending_request->done->Run();}continue;} // deadline 与完整响应竞争时仍以绝对期限为准。
 
 		if(
 			rpc_response.error_code()!=0&&
@@ -370,14 +350,12 @@ void RpcChannel::ReaderLoop(const std::shared_ptr<ConnectionState>& connection)
 		if(pending_request->done!=nullptr){
 			pending_request->done->Run();
 		}
+		}
+		if(invalid_frame){connection->stopped.store(true);break;} // 非法长度没有可靠恢复点。
 	}
 
 	connection->stopped.store(true);
-
-	FailPendingRequests(
-		connection, // 按实例清理，允许同地址的新连接继续工作。
-		"rpc connection closed"
-	);
+	auto remaining=TakeExpiredRequests(connection,RpcDeadline::max(),true);for(const auto& pending:remaining){const std::string reason=std::chrono::steady_clock::now()>=pending->deadline?"RPC_DEADLINE_EXCEEDED":"rpc connection closed";pending->reservation.reset();if(pending->controller!=nullptr){pending->controller->SetFailed(reason);}if(pending->done!=nullptr){pending->done->Run();}} // 断连与 deadline 仍竞争同一个领取点。
 
 	RemoveConnection(connection); // 清理映射时再次核对实例。
 	ReleaseConnection(connection);
@@ -399,23 +377,31 @@ void RpcChannel::CallMethod(
 	google::protobuf::Closure* done)
 {
 	if(done!=nullptr){
+		RpcDeadline deadline; // 生成这次调用唯一的绝对截止点。
+		try{deadline=MakeRpcDeadline();} // 配置读取也只在入口执行一次。
+		catch(const std::exception& error){if(controller!=nullptr){controller->SetFailed(error.what());}done->Run();return;} // 无效配置不能越过 protobuf 回调。
 		CallMethodAsync(
 			method,
 			controller,
 			request,
 			response,
-			done
+			done,
+			deadline
 		);
 
 		return;
 	}
+	RpcDeadline deadline; // 同步与异步共享同一种预算定义。
+	try{deadline=MakeRpcDeadline();} // 调用开始后所有阶段扣减此预算。
+	catch(const std::exception& error){if(controller!=nullptr){controller->SetFailed(error.what());}return;} // 无效配置立即报告。
 
 	CallMethodSync(
 		method,
 		controller,
 		request,
 		response,
-		nullptr
+		nullptr,
+		deadline
 	);
 }
 void RpcChannel::CallMethodAsync(
@@ -423,7 +409,8 @@ void RpcChannel::CallMethodAsync(
 	google::protobuf::RpcController* controller,
 	const google::protobuf::Message* request,
 	google::protobuf::Message* response,
-	google::protobuf::Closure* done)
+	google::protobuf::Closure* done,
+	RpcDeadline deadline)
 {
 	std::shared_ptr<RpcNodeLoad::Reservation> reservation; // 前置失败也要在回调前回滚。
 	auto finish_failed=[
@@ -449,6 +436,7 @@ void RpcChannel::CallMethodAsync(
 		finish_failed("invalid rpc argument");
 		return;
 	}
+	if(DeadlineExpired(deadline)){finish_failed("RPC_DEADLINE_EXCEEDED");return;} // 参数检查后先处理已耗尽预算。
 
 	const google::protobuf::ServiceDescriptor* service_descriptor=
 		method->service();
@@ -461,7 +449,7 @@ void RpcChannel::CallMethodAsync(
 	std::string service_name=service_descriptor->name();
 	std::string method_name=method->name();
 
-	ServiceDiscovery::GetInstance().Init();
+	if(!ServiceDiscovery::GetInstance().Init(deadline)){finish_failed("RPC_DEADLINE_EXCEEDED");return;} // ZooKeeper 会话沿用总期限。
 
 	std::uint64_t current_request_id=
 		request_id.fetch_add(
@@ -472,11 +460,13 @@ void RpcChannel::CallMethodAsync(
 	reservation=
 		ServiceDiscovery::GetInstance().ReserveNode(
 			service_name,
-			std::to_string(current_request_id)
+			std::to_string(current_request_id),
+			"",
+			deadline
 		);
 
 	if(!reservation){
-		finish_failed("CLIENT_CAPACITY_EXHAUSTED_OR_NO_NODE");
+		finish_failed(DeadlineExpired(deadline)?"RPC_DEADLINE_EXCEEDED":"CLIENT_CAPACITY_EXHAUSTED_OR_NO_NODE");
 		return;
 	}
 	const auto endpoint=reservation->Endpoint(); // 选择和容量预留使用同一地址。
@@ -566,10 +556,10 @@ void RpcChannel::CallMethodAsync(
 	send_buffer.append(argument_string);
 
 	std::shared_ptr<ConnectionState> connection=
-		GetOrCreateConnection(endpoint);
+		GetOrCreateConnection(endpoint,deadline);
 
 	if(connection==nullptr){
-		finish_failed("get persistent connection failed");
+		finish_failed(DeadlineExpired(deadline)?"RPC_DEADLINE_EXCEEDED":"get persistent connection failed");
 		return;
 	}
 
@@ -582,29 +572,31 @@ void RpcChannel::CallMethodAsync(
 	pending_request->response=response;
 	pending_request->done=done;
 	pending_request->reservation=std::move(reservation); // 将局部 RAII 责任转交 pending。
+	pending_request->deadline=deadline; // 响应线程可独立兑现同一截止点。
 
 	if(!RegisterPendingRequest(pending_request)){
 		pending_request->reservation.reset(); // 登记失败时在回调前回滚。
 		finish_failed("duplicate rpc request id");
 		return;
 	}
+	if(DeadlineExpired(deadline)){ // 超时检查与响应完成竞争同一领取点。
+		auto expired=TakePendingRequest(current_request_id,connection); // 仅成功领取者执行回调。
+		if(expired!=nullptr){expired->reservation.reset();if(expired->controller!=nullptr){expired->controller->SetFailed("RPC_DEADLINE_EXCEEDED");}if(expired->done!=nullptr){expired->done->Run();}}
+		return;
+	}
 
 	bool send_failed=false;
+	bool send_started=false; // 只有可能发送了部分帧时才隔离连接。
 
 	{
-		std::lock_guard<std::mutex> lock(
-			connection->write_mutex
-		);
-
-		if(
-			connection->stopped.load()||
-			send_exact(
+		std::unique_lock<std::timed_mutex> lock(connection->write_mutex,std::defer_lock); // 不在前一个慢发送后无限等待。
+		if(!lock.try_lock_until(deadline)||connection->stopped.load()){send_failed=true;} // 等待写锁本身也受期限限制。
+		else{send_started=true;send_failed=send_exact(
 				connection->file_descriptor,
 				send_buffer.data(),
-				send_buffer.size()
-			)<0
-		){
-			send_failed=true;
+				send_buffer.size(),
+				deadline
+			)<0; // 触碰 socket 后超时需要隔离连接。
 		}
 	}
 
@@ -615,18 +607,13 @@ void RpcChannel::CallMethodAsync(
 	std::shared_ptr<PendingRequest> failed_request=
 		TakePendingRequest(current_request_id,connection); // 发送失败只取回本连接的请求。
 
-	connection->stopped.store(true);
-
-	::shutdown(
-		connection->file_descriptor,
-		SHUT_RDWR
-	);
+	if(send_started){connection->stopped.store(true);::shutdown(connection->file_descriptor,SHUT_RDWR);} // 等写锁超时且未触碰 socket 时保留其他请求。
 
 	if(failed_request!=nullptr){
 		failed_request->reservation.reset(); // 发送失败只释放成功领取的请求。
 		if(failed_request->controller!=nullptr){
 			failed_request->controller->SetFailed(
-				"send rpc request failed"
+				DeadlineExpired(deadline)?"RPC_DEADLINE_EXCEEDED":"send rpc request failed"
 			);
 		}
 
@@ -638,67 +625,17 @@ void RpcChannel::CallMethodAsync(
 ssize_t RpcChannel::send_exact(
 	int file_descriptor,
 	const char* buffer,
-	std::size_t size)
-{
-	std::size_t total_sent=0;
-
-	while(total_sent<size){
-		ssize_t sent=::send(
-			file_descriptor,
-			buffer+total_sent,
-			size-total_sent,
-			MSG_NOSIGNAL
-		);
-
-		if(sent<0){
-			if(errno==EINTR){
-				continue;
-			}
-
-			return -1;
-		}
-
-		if(sent==0){
-			return -1;
-		}
-
-		total_sent+=static_cast<std::size_t>(sent);
-	}
-
-	return static_cast<ssize_t>(total_sent);
+	std::size_t size,
+	RpcDeadline deadline){
+	return SendExactUntil(file_descriptor,buffer,size,deadline); // 所有短写共享原始绝对截止点。
 }
 
 ssize_t RpcChannel::recv_exact(
 	int file_descriptor,
 	char* buffer,
-	std::size_t size)
-{
-	std::size_t total_read=0;
-
-	while(total_read<size){
-		ssize_t received=::recv(
-			file_descriptor,
-			buffer+total_read,
-			size-total_read,
-			0
-		);
-
-		if(received==0){
-			return 0;
-		}
-
-		if(received<0){
-			if(errno==EINTR){
-				continue;
-			}
-
-			return -1;
-		}
-
-		total_read+=static_cast<std::size_t>(received);
-	}
-
-	return static_cast<ssize_t>(total_read);
+	std::size_t size,
+	RpcDeadline deadline){
+	return ReceiveExactUntil(file_descriptor,buffer,size,deadline); // 所有短读共享原始绝对截止点。
 }
 
 void RpcChannel::CallMethodSync(
@@ -706,7 +643,8 @@ void RpcChannel::CallMethodSync(
 	google::protobuf::RpcController* controller,
 	const google::protobuf::Message* request,
 	google::protobuf::Message* response,
-	google::protobuf::Closure* done)
+	google::protobuf::Closure* done,
+	RpcDeadline deadline)
 {
 	auto set_failed=[controller](const std::string& reason){
 		if(controller!=nullptr){
@@ -723,6 +661,7 @@ void RpcChannel::CallMethodSync(
 
 		return;
 	}
+	if(DeadlineExpired(deadline)){set_failed("RPC_DEADLINE_EXCEEDED");if(done!=nullptr){done->Run();}return;} // 已耗尽时不启动后续阶段。
 
 	const google::protobuf::ServiceDescriptor* service_descriptor=
 		method->service();
@@ -740,7 +679,7 @@ void RpcChannel::CallMethodSync(
 	std::string service_name=service_descriptor->name();
 	std::string method_name=method->name();
 
-	ServiceDiscovery::GetInstance().Init();
+	if(!ServiceDiscovery::GetInstance().Init(deadline)){set_failed("RPC_DEADLINE_EXCEEDED");if(done!=nullptr){done->Run();}return;} // 初始 ZooKeeper 等待扣减同一预算。
 
 	std::uint64_t current_request_id =
     request_id.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -750,11 +689,13 @@ void RpcChannel::CallMethodSync(
 	auto reservation=
 		ServiceDiscovery::GetInstance().ReserveNode(
 			service_name,
-			route_key
+			route_key,
+			"",
+			deadline
 		);
 
 	if(!reservation){
-		set_failed("CLIENT_CAPACITY_EXHAUSTED_OR_NO_NODE");
+		set_failed(DeadlineExpired(deadline)?"RPC_DEADLINE_EXCEEDED":"CLIENT_CAPACITY_EXHAUSTED_OR_NO_NODE");
 
 		if(done!=nullptr){
 			done->Run();
@@ -790,9 +731,9 @@ void RpcChannel::CallMethodSync(
 		target_ip=endpoint.substr(0,separator);
 		target_port=static_cast<std::uint16_t>(port);
 		const int descriptor=RpcConnectPool::GetInstance().BorrowConnection(
-			target_ip,target_port,&borrow_failure);
+				target_ip,target_port,deadline,&borrow_failure);
 		if(descriptor==-1){
-			borrow_error="borrow connection failed endpoint="+endpoint+" "+borrow_failure.describe();
+			borrow_error=DeadlineExpired(deadline)?"RPC_DEADLINE_EXCEEDED":"borrow connection failed endpoint="+endpoint+" "+borrow_failure.describe();
 		}
 		return descriptor;
 	};
@@ -803,7 +744,7 @@ void RpcChannel::CallMethodSync(
 	if(client_fd==-1&&borrow_failure.can_failover()){
 		reservation.reset(); // 未发送任何字节，归还首选的本地预算。
 		reservation=ServiceDiscovery::GetInstance().ReserveNode(
-			service_name,route_key,ip_port);
+			service_name,route_key,ip_port,deadline);
 		if(reservation){
 			const auto primary_error=borrow_error;
 			fallback_attempted.fetch_add(1,std::memory_order_relaxed);
@@ -901,10 +842,11 @@ void RpcChannel::CallMethodSync(
 					send_exact(
 						client_fd,
 						send_buffer.data(),
-						send_buffer.size()
+						send_buffer.size(),
+						deadline
 					)<0
 				){
-					set_failed("send rpc request failed");
+					set_failed(DeadlineExpired(deadline)?"RPC_DEADLINE_EXCEEDED":"send rpc request failed");
 					is_bad=true;
 				}
 			}
@@ -920,12 +862,13 @@ void RpcChannel::CallMethodSync(
 				reinterpret_cast<char*>(
 					&network_response_length
 				),
-				sizeof(network_response_length)
+				sizeof(network_response_length),
+				deadline
 			)!=static_cast<ssize_t>(
 				sizeof(network_response_length)
 			)
 		){
-			set_failed("receive response header failed");
+			set_failed(DeadlineExpired(deadline)?"RPC_DEADLINE_EXCEEDED":"receive response header failed");
 			is_bad=true;
 		}else{
 			std::uint32_t response_length=
@@ -940,12 +883,13 @@ void RpcChannel::CallMethodSync(
 					recv_exact(
 						client_fd,
 						response_buffer.data(),
-						response_length
+						response_length,
+						deadline
 					)!=static_cast<ssize_t>(
 						response_length
 					)
 				){
-					set_failed("receive response body failed");
+					set_failed(DeadlineExpired(deadline)?"RPC_DEADLINE_EXCEEDED":"receive response body failed");
 					is_bad=true;
 				}else{
 					rpc::RpcResponse rpc_response;
@@ -972,6 +916,7 @@ void RpcChannel::CallMethodSync(
 			}
 		}
 	}
+	if(!is_bad&&DeadlineExpired(deadline)){set_failed("RPC_DEADLINE_EXCEEDED");is_bad=true;} // 解析和业务对象写入也计入端到端预算。
 
 	RpcConnectPool::GetInstance().ReturnConnection(
 		target_ip,

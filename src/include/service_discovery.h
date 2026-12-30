@@ -16,10 +16,12 @@ class ServiceDiscovery
 public:
     static ServiceDiscovery &GetInstance();
     void Init();
+    bool Init(RpcDeadline deadline); // 连接注册中心沿用调用截止点。
     std::string GetTargetNode(const std::string &service_name, const std::string &key);
+    std::string GetTargetNode(const std::string& service_name,const std::string& key,RpcDeadline deadline); // cache miss 受总期限约束。
 	std::string GetAlternativeNode(const std::string& service_name,const std::string& key,
 		const std::string& excluded_node);
-	std::shared_ptr<RpcNodeLoad::Reservation> ReserveNode(const std::string& service_name,const std::string& key,const std::string& excluded=""); // 选点并原子预留。
+	std::shared_ptr<RpcNodeLoad::Reservation> ReserveNode(const std::string& service_name,const std::string& key,const std::string& excluded="",RpcDeadline deadline=RpcDeadline::max()); // 选点并原子预留。
 
 private:
     ServiceDiscovery() = default;
@@ -28,7 +30,6 @@ private:
     ServiceDiscovery &operator=(const ServiceDiscovery &) = delete;
 
     ZkClient m_zkClient;
-    std::once_flag m_init_flag;
     std::unordered_map<std::string, std::unique_ptr<ConsistentHash>> m_chash_map; 
     std::unordered_map<std::string, std::vector<std::string>> m_nodes_cache;      
 	std::unordered_map<std::string,std::shared_ptr<const RpcNodeLoad::Nodes>> capacity_nodes; // 每服务不可变节点快照。

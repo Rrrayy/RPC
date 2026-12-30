@@ -26,16 +26,3 @@ void ServiceDiscovery::UpdateCapacityLocked(const std::string& service_name,cons
 		if(iter->second.expired()){iter=physical_nodes.erase(iter);}else{++iter;} // 避免节点地址无限积累。
 	}
 }
-std::shared_ptr<RpcNodeLoad::Reservation> ServiceDiscovery::ReserveNode(const std::string& service_name,const std::string& key,const std::string& excluded){ // 沿用哈希首选。
-	std::string primary; // 当前快照的首选地址。
-	if(excluded.empty()){primary=GetTargetNode(service_name,key);} // 首次调用允许填充发现缓存。
-	else{primary=GetAlternativeNode(service_name,key,excluded);} // 建连失败仅查询本地快照。
-	std::shared_ptr<const RpcNodeLoad::Nodes> nodes; // 锁外选择仍保留快照。
-	{ // 发布与读取同一把锁同步。
-		std::shared_lock<std::shared_timed_mutex> lock(m_rw_mtx); // 不修改缓存。
-		const auto iter=capacity_nodes.find(service_name); // 查询本服务容量集合。
-		if(iter==capacity_nodes.end()){return {};} // 无节点时不分配。
-		nodes=iter->second; // 复制共享指针。
-	}
-	return RpcNodeLoad::Select(*nodes,primary,excluded); // 最多尝试首选与两个候选。
-}
